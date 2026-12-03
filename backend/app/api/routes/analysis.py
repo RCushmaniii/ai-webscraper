@@ -34,12 +34,28 @@ from app.services.report_findings import (
     pagespeed_summary_text,
     redirect_findings,
 )
-from app.core.auth import get_current_user, get_auth_client
+from app.core.auth import get_current_user, get_admin_user, get_auth_client
+from app.core.url_safety import UnsafeURLError
 from app.models.models import User
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/analysis", tags=["analysis"])
+# Nothing on this router is anonymous. Until 2026-12-02 only the four /report
+# endpoints checked a login; the rest (LLM calls that spend the OpenAI budget,
+# and /url, which fetches any address) were open to the internet and were
+# abused that day from one IP for ~1,000 calls. Router-level auth means a new
+# endpoint added here is protected by default.
+router = APIRouter(
+    prefix="/analysis",
+    tags=["analysis"],
+    dependencies=[Depends(get_current_user)],
+)
+
+# Ad-hoc analysis tools the SPA never calls (it only uses the /report
+# endpoints). Kept for admin debugging; closed to everyone else because each
+# call spends OpenAI money, and /url makes the server fetch a caller's URL.
+# Caddy also returns 404 for these paths in production (defence in depth).
+_ADMIN_ONLY = [Depends(get_admin_user)]
 
 # Max AI report generations per crawl for free-tier (non-admin) users.
 # The app is publicly reachable, so an unbounded "Regenerate" button lets anyone
@@ -195,7 +211,7 @@ class UsageSummaryResponse(BaseModel):
 # Status Endpoints
 # =========================================
 
-@router.get("/status", response_model=LLMStatusResponse)
+@router.get("/status", response_model=LLMStatusResponse, dependencies=_ADMIN_ONLY)
 async def get_llm_status():
     """
     Get LLM service status and configuration.
@@ -219,7 +235,7 @@ async def get_llm_status():
     )
 
 
-@router.get("/tasks")
+@router.get("/tasks", dependencies=_ADMIN_ONLY)
 async def list_available_tasks():
     """
     List all available LLM tasks with their configurations.
@@ -245,7 +261,7 @@ async def list_available_tasks():
 # Single Page Analysis
 # =========================================
 
-@router.post("/page")
+@router.post("/page", dependencies=_ADMIN_ONLY)
 async def analyze_page(request: AnalyzePageRequest):
     """
     Analyze a single page with LLM.
@@ -298,7 +314,7 @@ async def analyze_page(request: AnalyzePageRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/url")
+@router.post("/url", dependencies=_ADMIN_ONLY)
 async def analyze_url(request: AnalyzeUrlRequest):
     """
     Fetch a URL and analyze its content.
@@ -308,7 +324,9 @@ async def analyze_url(request: AnalyzeUrlRequest):
     try:
         result = await quick_analyze_url(str(request.url))
         return result
-        
+
+    except UnsafeURLError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"URL analysis failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -318,7 +336,7 @@ async def analyze_url(request: AnalyzeUrlRequest):
 # Image Analysis
 # =========================================
 
-@router.post("/images/alt-text")
+@router.post("/images/alt-text", dependencies=_ADMIN_ONLY)
 async def suggest_alt_text(request: AltTextRequest):
     """
     Generate alt text suggestions for images.
@@ -349,7 +367,7 @@ async def suggest_alt_text(request: AltTextRequest):
 # Crawl Analysis
 # =========================================
 
-@router.post("/crawl/{crawl_id}/analyze")
+@router.post("/crawl/{crawl_id}/analyze", dependencies=_ADMIN_ONLY)
 async def analyze_crawl(
     crawl_id: str,
     background_tasks: BackgroundTasks,
@@ -1961,7 +1979,7 @@ async def export_report_csv(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/crawl/{crawl_id}/usage")
+@router.get("/crawl/{crawl_id}/usage", dependencies=_ADMIN_ONLY)
 async def get_crawl_usage(crawl_id: str):
     """
     Get LLM usage statistics for a crawl.
@@ -1977,7 +1995,7 @@ async def get_crawl_usage(crawl_id: str):
 # Specific Analysis Endpoints
 # =========================================
 
-@router.post("/content-quality")
+@router.post("/content-quality", dependencies=_ADMIN_ONLY)
 async def analyze_content_quality(
     url: str,
     content: str,
@@ -2009,7 +2027,7 @@ async def analyze_content_quality(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/seo-recommendations")
+@router.post("/seo-recommendations", dependencies=_ADMIN_ONLY)
 async def get_seo_recommendations(
     url: str,
     content: str,
@@ -2045,7 +2063,7 @@ async def get_seo_recommendations(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/meta-description")
+@router.post("/meta-description", dependencies=_ADMIN_ONLY)
 async def generate_meta_description(
     url: str,
     title: str,
@@ -2075,7 +2093,7 @@ async def generate_meta_description(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/categorize")
+@router.post("/categorize", dependencies=_ADMIN_ONLY)
 async def categorize_page(
     url: str,
     content: str,
@@ -2105,7 +2123,7 @@ async def categorize_page(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/extract-topics")
+@router.post("/extract-topics", dependencies=_ADMIN_ONLY)
 async def extract_topics(
     url: str,
     content: str,
@@ -2139,7 +2157,7 @@ async def extract_topics(
 # Image Analysis Data Retrieval
 # =========================================
 
-@router.get("/crawl/{crawl_id}/images")
+@router.get("/crawl/{crawl_id}/images", dependencies=_ADMIN_ONLY)
 async def get_crawl_images(crawl_id: str):
     """
     Get all image analysis results for a crawl.

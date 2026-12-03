@@ -19,6 +19,7 @@ from app.services.content_extractor import SmartContentExtractor
 from app.core.domain_blacklist import is_domain_blacklisted, get_blacklist_reason
 from app.services.nav_detector import NavDetector
 from app.core.performance import median_ms
+from app.core.url_safety import make_request_guard
 from app.services.politeness import (
     BOT_USER_AGENT,
     MAX_CONSECUTIVE_BLOCKS,
@@ -77,12 +78,17 @@ class Crawler:
         # still carry one, so fall back to the bot identity rather than send it.
         requested_ua = (self.crawl.user_agent or "").strip()
         self.user_agent = requested_ua if requested_ua and not is_browser_impersonating(requested_ua) else BOT_USER_AGENT
+        # The request hook vets EVERY request, redirect hops and link probes
+        # included (see app/core/url_safety.make_request_guard). Before
+        # 2026-12-02 only the queued URL was checked, so a redirect into
+        # 169.254.169.254 was fetched and stored as a readable snapshot.
         self.client = httpx.AsyncClient(
             follow_redirects=True,
             max_redirects=10,
             timeout=15.0,
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
-            headers=self._get_headers()
+            headers=self._get_headers(),
+            event_hooks={"request": [make_request_guard()]},
         )
         # Pacing is keyed by host and shared across every crawl in the process.
         self.rate_limiter = RateLimiter(self.crawl.rate_limit, host=self.domain)

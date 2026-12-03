@@ -555,13 +555,13 @@ async def quick_analyze_url(
     Fetch and analyze a URL.
     Convenience function for quick testing.
     """
-    import httpx
     from bs4 import BeautifulSoup
-    
-    async with httpx.AsyncClient() as client:
-        response = await client.get(url, follow_redirects=True, timeout=30)
-        html = response.text
-    
+    from app.core.url_safety import safe_get
+
+    # Never a bare httpx.get on a caller-supplied URL: this was the SSRF hole
+    # abused on 2026-12-02. safe_get refuses non-public hosts on every hop.
+    _final_url, html = await safe_get(url)
+
     soup = BeautifulSoup(html, 'lxml')
     
     # Extract content
