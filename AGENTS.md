@@ -226,6 +226,15 @@ Since 2026-10-20 (before that, the report called a 97/100 Lighthouse site "criti
 
 Since 2026-10-20 the strategy analysis stores and shows **no scores** (six unlike pages used to get the identical 75/80/70; a prospect's AI assistant called it out). `backend/app/services/strategy_evidence.py` is the gate: the model must return verbatim `evidence` quotes, Python checks them against the skeleton it was given, and a page whose quotes do not verify loses its gaps/issues/suggestions/recommendation and is shown as "no verifiable note". Pricing pages have their own purpose (`pricing`) and are not graded as sales letters. Do not reintroduce a numeric content-strategy score unless it is computed from counted signals with a published rubric.
 
+### 1d. Abuse hardening (incident 2026-12-02)
+
+One IP sent ~1,000 POSTs to analysis endpoints that had **no login check**: ~850 to `/analysis/url` (fetched any URL, so SSRF into `127.0.0.1`, Docker, `169.254.169.254`) and the rest to LLM endpoints that spend the OpenAI budget. The flood exhausted Upstash, Upstash returned "database temporarily rate-limited", and the app limiter **failed open**. Binding rules since then:
+
+- **The analysis router requires login at router level**; ad-hoc tools (`/url`, `/page`, `/content-quality`, ...) are **admin-only**. Only the four `/crawl/{id}/report*` endpoints serve normal users. `tests/test_security_hardening.py` fails if a new analysis route is not classified.
+- **Caddy returns 404** for every `/api/v1/analysis/*` path except `/crawl/{id}/report[/export/pdf|csv]`, and caps POST/PUT/PATCH/DELETE on `/api/*` at **30/min per IP** (`rate_limit` zone `scraper_api_writes`). Exposing a new analysis endpoint to the SPA means editing that Caddy matcher too.
+- **Any fetch of a caller-supplied URL goes through `app/core/url_safety.safe_get`** (public addresses only, every redirect hop re-checked, 5 MB cap). Never a bare `httpx.get(url, follow_redirects=True)`.
+- **The limiter never fails open.** Upstash error or >1 s → the in-process limiter for 60 s (exact in prod: one uvicorn process). A per-IP bucket is always enforced alongside the unverified-`sub` user bucket, so rotating fake tokens does not mint fresh buckets.
+
 ### 2. User Tier System
 
 **Users have tier-based access**:
@@ -679,5 +688,5 @@ https://deepwiki.com/RCushmaniii/ai-resume-tailor
 
 ---
 
-**Last Updated**: October 20, 2026
+**Last Updated**: December 2, 2026
 **Maintained By**: Claude (Anthropic) + CushLabs Team

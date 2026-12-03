@@ -10,6 +10,7 @@ checks, and static assets are never throttled so normal SPA navigation is
 unaffected and we avoid a remote round-trip on every request.
 """
 
+import asyncio
 import time
 import logging
 from typing import Optional, Dict, Tuple
@@ -153,9 +154,10 @@ class UpstashRateLimiter:
             Tuple of (allowed, current_count, reset_epoch_seconds).
 
         Raises:
-            Exception: Any transport/Upstash error is propagated so the caller
-            can decide how to degrade. We fail OPEN at the call site — a broken
-            limiter must never take the API down.
+            Exception: Any transport/Upstash error is propagated; the caller
+            (_check_window) falls back to the local limiter. It must never
+            fail open: that is exactly what an attacker exploits by
+            exhausting the Upstash quota (2026-12-02).
         """
         count = await self._redis.incr(key)
 
@@ -189,12 +191,52 @@ else:
     )
 
 
+# How long one Upstash call may take before we stop waiting for it.
+UPSTASH_TIMEOUT_SECONDS = 1.0
+# After an Upstash failure, skip it entirely for this long and use the local
+# limiter, so a dead/throttled Redis neither adds latency to every request nor
+# floods the log (1,026 identical warnings on 2026-12-02).
+UPSTASH_COOLDOWN_SECONDS = 60.0
+_upstash_down_until: float = 0.0
+
+
+async def _check_window(key: str, limit: int, window: int) -> Tuple[bool, int, int]:
+    """
+    Count one request against a window. Upstash when healthy, otherwise the
+    in-process limiter.
+
+    NEVER fails open. Until 2026-12-02 any Upstash error meant "allow": an
+    attacker flooded the API, Upstash answered "Your database has been
+    temporarily rate-limited", and from then on every request was let through
+    unthrottled -- the attack disabled its own brake. Production runs ONE
+    uvicorn process in ONE container, so the local limiter is an exact
+    substitute there; on a multi-instance deploy it would be per-instance,
+    which is still a real limit rather than none.
+    """
+    global _upstash_down_until
+
+    if _upstash_limiter is not None and time.monotonic() >= _upstash_down_until:
+        try:
+            return await asyncio.wait_for(
+                _upstash_limiter.check_rate_limit(key, limit, window),
+                timeout=UPSTASH_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            _upstash_down_until = time.monotonic() + UPSTASH_COOLDOWN_SECONDS
+            logger.error(
+                f"Upstash rate limiter failed ({type(e).__name__}: {e}); using the local "
+                f"limiter for {int(UPSTASH_COOLDOWN_SECONDS)}s. Requests are still limited."
+            )
+
+    return _rate_limiter.check_rate_limit(key, limit, window)
+
+
 async def _enforce(identity: str, tier: str) -> Tuple[bool, Optional[str], Dict[str, str]]:
     """
     Check per-minute AND per-hour limits for an identity (user id or IP).
 
-    Fails OPEN on any limiter error so an Upstash outage degrades to "allow"
-    rather than locking every caller out. Returns (allowed, message, headers).
+    Returns (allowed, message, headers). A limiter backend failure degrades to
+    the local limiter (see _check_window), never to "allow everything".
     """
     limits = get_rate_limit(tier)
     windows = (
@@ -204,15 +246,7 @@ async def _enforce(identity: str, tier: str) -> Tuple[bool, Optional[str], Dict[
 
     for limit_type, limit, window in windows:
         key = f"rl:{identity}:{limit_type}"
-        try:
-            if _upstash_limiter is not None:
-                allowed, current, reset_time = await _upstash_limiter.check_rate_limit(key, limit, window)
-            else:
-                allowed, current, reset_time = _rate_limiter.check_rate_limit(key, limit, window)
-        except Exception as e:
-            # Fail open — never block legitimate traffic because the limiter is down.
-            logger.warning(f"Rate limiter unavailable ({e}); allowing request for {identity}.")
-            return (True, None, {})
+        allowed, current, reset_time = await _check_window(key, limit, window)
 
         if not allowed:
             logger.warning(
@@ -248,10 +282,13 @@ def _identity_from_request(request: Request) -> Tuple[str, Optional[str]]:
         except Exception:
             pass  # Malformed token — fall through to IP-based bucketing.
 
-    # Behind Caddy the real client IP is the first entry of X-Forwarded-For.
+    return (f"ip:{_client_ip(request)}", None)
+
+
+def _client_ip(request: Request) -> str:
+    """Behind Caddy the real client IP is the first entry of X-Forwarded-For."""
     fwd = request.headers.get("x-forwarded-for", "")
-    client_ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
-    return (f"ip:{client_ip}", None)
+    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "unknown")
 
 
 # ============================================================================
@@ -334,7 +371,16 @@ async def rate_limit_middleware(request: Request, call_next):
     request.state.user_id = user_id
 
     tier = get_tier_from_user(user_id) if user_id else SubscriptionTier.FREE.value
-    allowed, error_msg, headers = await _enforce(identity, tier)
+
+    # The per-IP bucket is ALWAYS enforced. The user bucket comes from an
+    # UNVERIFIED `sub`, so on its own an attacker could mint a fresh `sub` per
+    # request and never share a bucket. The IP bucket bounds that; the user
+    # bucket still keeps one account behind a shared IP (office NAT) to its own
+    # limit. Caddy also caps writes per IP at the edge.
+    ip_identity = f"ip:{_client_ip(request)}"
+    allowed, error_msg, headers = await _enforce(ip_identity, SubscriptionTier.FREE.value)
+    if allowed and identity != ip_identity:
+        allowed, error_msg, headers = await _enforce(identity, tier)
 
     if not allowed:
         headers = {**headers, "X-RateLimit-Remaining": "0"}
