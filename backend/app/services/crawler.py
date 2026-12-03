@@ -1797,9 +1797,11 @@ class Crawler:
             except ValueError:
                 pass
 
-            # DNS rebinding protection: resolve hostname and check resolved IP
-            if self._is_private_ip(hostname):
-                return False
+            # No DNS lookup here. This runs synchronously for every sitemap
+            # URL, and a blocking getaddrinfo per entry stalled the whole event
+            # loop on large sitemaps. Resolved-address checks happen on every
+            # actual request (and every redirect hop) in the client's request
+            # hook, app/core/url_safety.make_request_guard, since 2026-12-02.
 
         # Check file extensions to skip
         skip_extensions = {

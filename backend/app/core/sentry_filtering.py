@@ -36,6 +36,15 @@ _TRANSIENT_MESSAGES = (
     "connection reset by peer",
     "connection aborted",
     "max retries exceeded",
+    # Supabase's gateway (Envoy) answering "upstream connect error ... delayed
+    # connect error: 111" when PostgREST is briefly unreachable. postgrest-py
+    # then fails to parse that plaintext and raises "JSON could not be
+    # generated"; PostgREST itself always answers JSON, so that message only
+    # appears when the gateway, not our query, failed. Sentry
+    # BACKEND-CUSHLABS-AI-WEBSCRAPER-D, 8 events Jul-Aug 2026.
+    "upstream connect error",
+    "connection refused",
+    "json could not be generated",
 )
 
 

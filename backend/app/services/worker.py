@@ -54,7 +54,50 @@ async def _collect_pagespeed(crawl_id: str, start_task: "asyncio.Task", pages_sa
         return None
 
 
+# How many crawls may run at once across the whole process. Sign-up is open and
+# every account gets free crawls, so without a cap a handful of throwaway
+# accounts could run a dozen crawls together on the 4 GB VPS that also serves
+# the paying client portal. Extra crawls wait (status stays "queued") and start
+# as slots free up; the stale-crawl monitor fails one that waits > 60 min.
+MAX_CONCURRENT_CRAWLS = 3
+_crawl_slots: Optional[asyncio.Semaphore] = None
+_crawl_slots_loop: Optional[asyncio.AbstractEventLoop] = None
+
+# A crawl that left these states while queued (stopped by its owner, failed by
+# the stale monitor, deleted) must not start when its slot comes up.
+_STARTABLE_STATUSES = {"queued", "pending", "in_progress"}
+
+
+def _get_crawl_slots() -> asyncio.Semaphore:
+    """One semaphore per event loop (tests run several loops; prod runs one)."""
+    global _crawl_slots, _crawl_slots_loop
+    loop = asyncio.get_running_loop()
+    if _crawl_slots is None or _crawl_slots_loop is not loop:
+        _crawl_slots = asyncio.Semaphore(MAX_CONCURRENT_CRAWLS)
+        _crawl_slots_loop = loop
+    return _crawl_slots
+
+
 async def crawl_site(crawl_id: str) -> Dict[str, Any]:
+    """Run a crawl once a global slot is free (see MAX_CONCURRENT_CRAWLS)."""
+    slots = _get_crawl_slots()
+    if slots.locked():
+        logger.info(f"Crawl {crawl_id} waiting: {MAX_CONCURRENT_CRAWLS} crawls already running")
+    async with slots:
+        try:
+            rows = service_client.table("crawls").select("status").eq("id", crawl_id).execute().data
+        except Exception as e:  # noqa: BLE001 - _run_crawl re-fetches and reports properly
+            logger.warning(f"Could not re-check status of crawl {crawl_id} before starting: {e}")
+            rows = None
+        if rows is not None:
+            status = rows[0].get("status") if rows else None
+            if status not in _STARTABLE_STATUSES:
+                logger.info(f"Crawl {crawl_id} not started: status is {status!r} after queueing")
+                return {"crawl_id": crawl_id, "status": "skipped", "reason": status}
+        return await _run_crawl(crawl_id)
+
+
+async def _run_crawl(crawl_id: str) -> Dict[str, Any]:
     """
     Background task to crawl a site.
 

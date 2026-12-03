@@ -2157,6 +2157,12 @@ async def extract_topics(
 # Image Analysis Data Retrieval
 # =========================================
 
+IMAGE_ANALYSIS_SELECT = (
+    "id, page_id, crawl_id, src_url, current_alt_text, suggested_alt_text, "
+    "is_decorative, confidence:suggestion_confidence, issues, score, created_at"
+)
+
+
 @router.get("/crawl/{crawl_id}/images", dependencies=_ADMIN_ONLY)
 async def get_crawl_images(crawl_id: str):
     """
@@ -2168,9 +2174,13 @@ async def get_crawl_images(crawl_id: str):
         from app.db.supabase import supabase_client
         
         # Fetch image analysis data
+        # Column names verified against the live table on 2026-12-03 (Sentry
+        # BACKEND-CUSHLABS-AI-WEBSCRAPER-11): it has `suggestion_confidence`, not
+        # `confidence`, and no `context` column, so this select 500'd for every
+        # crawl. The alias keeps the response key `confidence`. Keep
+        # IMAGE_ANALYSIS_SELECT in step with tests/test_triage_fixes.py.
         result = supabase_client.table("image_analysis").select(
-            "id, page_id, crawl_id, src_url, current_alt_text, suggested_alt_text, "
-            "is_decorative, confidence, context, created_at"
+            IMAGE_ANALYSIS_SELECT
         ).eq("crawl_id", crawl_id).order("created_at", desc=True).execute()
         
         images = result.data if result.data else []
@@ -2193,7 +2203,7 @@ async def get_crawl_images(crawl_id: str):
             "images": images,
             "pages": list(pages.values()),
             "total_count": len(images),
-            "missing_alt_count": len([img for img in images if not img.get("current_alt")]),
+            "missing_alt_count": len([img for img in images if not img.get("current_alt_text")]),
             "poor_quality_count": len([img for img in images if img.get("confidence", 1.0) < 0.7])
         }
         
