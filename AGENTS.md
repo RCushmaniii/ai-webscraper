@@ -232,7 +232,7 @@ One IP sent ~1,000 POSTs to analysis endpoints that had **no login check**: ~850
 
 - **The analysis router requires login at router level**; ad-hoc tools (`/url`, `/page`, `/content-quality`, ...) are **admin-only**. Only the four `/crawl/{id}/report*` endpoints serve normal users. `tests/test_security_hardening.py` fails if a new analysis route is not classified.
 - **Caddy returns 404** for every `/api/v1/analysis/*` path except `/crawl/{id}/report[/export/pdf|csv]`, and caps POST/PUT/PATCH/DELETE on `/api/*` at **30/min per IP** (`rate_limit` zone `scraper_api_writes`). Exposing a new analysis endpoint to the SPA means editing that Caddy matcher too.
-- **Any fetch of a caller-supplied URL goes through `app/core/url_safety.safe_get`** (public addresses only, every redirect hop re-checked, 5 MB cap). Never a bare `httpx.get(url, follow_redirects=True)`.
+- **Any fetch of a caller-supplied URL goes through `app/core/url_safety`**: one-off fetches use `safe_get` (public addresses only, every redirect hop re-checked, 5 MB cap); a long-lived client carries `event_hooks={"request": [make_request_guard()]}`, as the crawler's does, which vets page fetches, every redirect hop and broken-link probes. Sign-up is open, so before this a user could crawl a page redirecting to `169.254.169.254` and read the stored snapshot. Never a bare `httpx.get(url, follow_redirects=True)`.
 - **The limiter never fails open.** Upstash error or >1 s → the in-process limiter for 60 s (exact in prod: one uvicorn process). A per-IP bucket is always enforced alongside the unverified-`sub` user bucket, so rotating fake tokens does not mint fresh buckets.
 
 ### 2. User Tier System

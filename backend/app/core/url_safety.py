@@ -25,8 +25,10 @@ time, so a DNS-rebinding host with a ~0s TTL could still swap answers between
 the two lookups. Pinning the connection to the vetted IP would close it; the
 only caller is now admin-only, so it is not worth the TLS/SNI complexity yet.
 
-The crawler (`Crawler._should_crawl_url`) has its own equivalent check; keep the
-two in agreement if either changes.
+The crawler's HTTP client carries `make_request_guard()` as a request hook, so
+every fetch it makes (pages, redirect hops, link probes) passes the same rule.
+`Crawler._should_crawl_url` keeps an earlier queue-time check; keep the two in
+agreement if either changes.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ import asyncio
 import ipaddress
 import logging
 import socket
+import time
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
@@ -94,6 +97,33 @@ async def assert_public_url(url: str) -> None:
         if not _ip_is_public(ipaddress.ip_address(addr.split("%", 1)[0])):
             logger.warning("SSRF blocked: %s resolves to non-public %s", host, addr)
             raise UnsafeURLError("That address is not on the public internet.")
+
+
+def make_request_guard(cache_ttl: float = 300.0):
+    """
+    httpx `event_hooks={"request": [...]}` hook that refuses non-public targets.
+
+    httpx runs request hooks before EVERY request it sends, including each
+    redirect hop of a follow_redirects client, so one hook covers page fetches,
+    redirects and broken-link probes. It exists because the crawler only vetted
+    the URL it queued: a public page redirecting to 169.254.169.254 was fetched
+    and its body stored as an HTML snapshot the crawl owner can read, and link
+    probes went to any URL a page linked to with no check at all.
+
+    A host that passed is remembered for `cache_ttl` seconds per client so the
+    DNS lookup does not inflate the TTFB the report presents as measured.
+    """
+    passed: dict[str, float] = {}
+
+    async def guard(request: httpx.Request) -> None:
+        host = request.url.host
+        now = time.monotonic()
+        if passed.get(host, 0.0) > now:
+            return
+        await assert_public_url(str(request.url))
+        passed[host] = now + cache_ttl
+
+    return guard
 
 
 async def safe_get(

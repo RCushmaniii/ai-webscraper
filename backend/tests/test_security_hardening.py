@@ -276,3 +276,55 @@ class TestAnalysisAuthGate:
             app.dependency_overrides.pop(get_current_user, None)
         assert r.status_code == 400
         assert "public internet" in r.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Crawler: every request (redirect hops, link probes) passes the same guard
+# ---------------------------------------------------------------------------
+
+class TestCrawlerRequestGuard:
+    def _with_transport(self, crawler, handler):
+        """Swap the transport but keep the crawler's own client config and hooks."""
+        hooks = crawler.client.event_hooks
+        crawler.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=True, event_hooks=hooks
+        )
+
+    def test_crawler_client_carries_the_guard(self, make_crawler):
+        crawler = make_crawler()
+        assert crawler.client.event_hooks["request"], "crawler client lost its SSRF request hook"
+
+    async def test_redirect_into_metadata_is_not_fetched(self, make_crawler, fake_dns):
+        crawler = make_crawler()
+        fetched = []
+
+        def handler(request):
+            fetched.append(str(request.url))
+            if request.url.host == "public.example":
+                return httpx.Response(302, headers={"location": "http://169.254.169.254/hetzner/v1/userdata"})
+            return httpx.Response(200, text="instance-userdata")
+
+        self._with_transport(crawler, handler)
+        with pytest.raises(UnsafeURLError):
+            await crawler._timed_get("https://public.example/")
+        assert fetched == ["https://public.example/"]
+
+    async def test_link_probe_to_internal_address_is_refused(self, make_crawler, fake_dns):
+        crawler = make_crawler()
+        crawler.rate_limiter.delay = 0
+        probed = []
+
+        def handler(request):
+            probed.append(str(request.url))
+            return httpx.Response(200)
+
+        self._with_transport(crawler, handler)
+        status, _latency, error = await crawler._probe_link("http://10.0.0.5:6379/")
+        assert status == 0 and error
+        assert probed == []
+
+    async def test_public_page_still_fetches(self, make_crawler, fake_dns):
+        crawler = make_crawler()
+        self._with_transport(crawler, lambda r: httpx.Response(200, html="<h1>hi</h1>"))
+        response, _timing = await crawler._timed_get("https://public.example/")
+        assert response.status_code == 200
