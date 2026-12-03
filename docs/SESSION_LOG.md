@@ -4,6 +4,71 @@ Entries are newest-first. Each entry documents one Claude Code working session.
 
 ---
 
+## Open Items
+
+> Standing register. Not a dated entry — it is the CURRENT state of what is unfinished.
+> **An item leaves this list only when it has been verified end to end.**
+
+### Upstash quota is exhausted, so rate limiting runs on the in-process fallback
+
+**Medium** · opened 2026-10-19 · blocks: nothing today (fallback is exact with one uvicorn process); a second worker or replica would split the counts
+
+Upstash answers "database temporarily rate-limited". Since PR #119 the limiter no longer fails open: after 1 s or an error it uses the local limiter for 60 s. The Caddy edge cap (30 writes/min/IP) sits in front of both.
+
+**Next:** check usage at https://console.upstash.com/redis and give this app its own free database if the quota is shared with other projects.
+
+### Leaked-password protection is off in Supabase Auth
+
+**Low** · opened 2026-12-02 · blocks: nothing; 2 accounts exist
+
+The last Supabase security advisor warning besides the intentional `vector`-in-public one. The CLI access token could not be located without guessing at credential storage, so it was not set via the Management API.
+
+**Next:** https://supabase.com/dashboard/project/kbltwyiowkbxzhhhozxf/auth/protection → "Prevent use of leaked passwords" on → Save (may need the Pro plan; skip if greyed out).
+
+### Batch creation is dead code
+
+**Low** · opened 2026-10-20 · blocks: nothing (no UI calls it)
+
+`backend/app/api/routes/batches.py:77` reads `batch.rate_limit`, which the model does not have, so the route 500s if ever called.
+
+**Next:** delete the batches route or add the field; check the SPA has no caller first.
+
+### Resolved
+
+- 2026-12-02: analysis endpoints unauthenticated + SSRF + fail-open limiter (PR #119); Sentry #120/#100, crawl cap, password change, DB function hardening (PR #121); anonymous audit_log writes (PR #122); all 36 Dependabot alerts closed.
+
+---
+
+## Session: 2026-12-02 (abuse incident response, security hardening; PRs #119, #121, #122)
+
+**Outcome:** the 2026-12-02 attack's holes are closed and verified in production; 0 open issues, PRs and Dependabot alerts.
+
+### Accomplished
+
+- **Incident (04:57–~15:00 UTC):** one IP, ~850 POSTs to unauthenticated `/analysis/url` (~500 refused connections = SSRF port scan) plus LLM endpoints; Upstash throttled and the limiter failed open 1,026 times. Hetzner metadata was reachable but userdata is 0 bytes; OpenAI cost < $2.
+- **PR #119:** analysis router requires login, ad-hoc tools admin-only; `app/core/url_safety.py` (`safe_get`, `make_request_guard`) on every caller-supplied fetch incl. the crawler; limiter never fails open + per-IP bucket. Caddy (VPS, outside repo; backup `/etc/caddy/Caddyfile.bak.20261203-015153`): 404 for non-report analysis paths, 30 writes/min/IP.
+- **PR #121:** #120 image-analysis 500 (nonexistent columns), #100 Supabase gateway blips classed transient + Sentry prod-only; `MAX_CONCURRENT_CRAWLS = 3`; change-password fixed (never worked); Pillow 13, vite/react-router/follow-redirects/ws patched; migration `20261203030000` (SECURITY DEFINER revokes, search_path pins, new users `role='user'`); openapi hidden in prod.
+- **PR #122:** migration `20261203040000` — anyone with the anon key could insert forged audit_log rows; insert policies dropped, writes revoked, SELECT policies merged.
+- **Verified live:** SSRF blocks inside the container; edge 429; real sign-up after revokes (role=user); password change wrong/right/new/old; anon audit insert 401, service-role write OK, 0 forged rows. Advisors 19 → 2 warnings. Deployed `ff42e4d`, smoke green.
+
+### Decisions Made
+
+- `vector` stays in `public`: moving it risks the embedding search for an advisory-only gain.
+- Rollbacks live in `supabase/rollbacks/`, outside `migrations/`, so `db push` never applies them.
+
+### Findings worth keeping
+
+- Postgres checks EXECUTE on trigger functions only at CREATE TRIGGER, so revoking it does not break the auth.users triggers (proved with a real sign-up).
+- Dependabot took ~18 min after the dependency graph showed fixed versions to close the alerts; the graph shows `null` for range-pinned pip packages but alerts still close.
+- Supabase CLI v2.39 lacks `db advisors`: use `npx -y supabase@latest db advisors --linked`; `db query` needs `--read-only` in agent mode.
+
+### Immediate Next Steps
+
+- [ ] (Don't break what pays) Upstash quota — see Open Items; the fallback is single-process only.
+- [ ] (Tidiness) leaked-password toggle and dead batches route — see Open Items.
+
+---
+
 ## Session: 2026-10-26 (backend container runs as non-root; PR #116)
 
 **Outcome:** PR #116 merged and deployed. The backend container runs as uid 1000 instead of root; the
