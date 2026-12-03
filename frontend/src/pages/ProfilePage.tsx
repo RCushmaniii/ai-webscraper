@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { apiService } from '../services/api';
 import { usePageTitle } from '../hooks/usePageTitle';
+import { getApiErrorMessage } from '../lib/apiError';
 
 const ProfilePage: React.FC = () => {
   usePageTitle('Profile');
@@ -100,7 +101,7 @@ const ProfilePage: React.FC = () => {
       }));
     } catch (err) {
       console.error('Error updating password:', err);
-      setError('Failed to update password. Please check your current password and try again.');
+      setError(getApiErrorMessage(err, 'Failed to update password. Please check your current password and try again.'));
     } finally {
       setLoading(false);
     }

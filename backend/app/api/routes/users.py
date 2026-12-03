@@ -67,56 +67,80 @@ async def update_user_profile(
         logger.error(f"Error updating user profile: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to update profile: {str(e)}")
 
+MIN_PASSWORD_LENGTH = 8
+
+
 @router.post("/me/change-password", response_model=Dict[str, str])
 async def change_user_password(
     password_data: Dict[str, str],
     current_user: User = Depends(get_current_user)
 ):
     """
-    Change current user's password.
+    Change the current user's password after re-checking the current one.
+
+    Until 2026-12-03 this sent the user's UUID as the bearer token, so Supabase
+    rejected every call (the feature never worked) and the current password was
+    never checked. Now: sign in with email + current password (proves the
+    caller knows it and yields a fresh access token), then update the password
+    with that token. Accounts created through Google have no password and get
+    the same "incorrect" answer, which is accurate.
     """
+    import httpx
+
+    current_password = password_data.get("current_password") or ""
+    new_password = password_data.get("new_password") or ""
+    if not current_password or not new_password:
+        raise HTTPException(status_code=400, detail="Enter your current password and a new password.")
+    if len(new_password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The new password must be at least {MIN_PASSWORD_LENGTH} characters.",
+        )
+    if new_password == current_password:
+        raise HTTPException(status_code=400, detail="The new password must be different from the current one.")
+
+    headers = {"apikey": supabase_client.supabase_key}
     try:
-        current_password = password_data.get("current_password")
-        new_password = password_data.get("new_password")
-        
-        if not current_password or not new_password:
-            raise HTTPException(status_code=400, detail="Both current_password and new_password are required")
-        
-        # Use Supabase auth to update password
-        # Note: This would typically require additional validation of current password
-        # For now, we'll use Supabase's update user method
-        
-        try:
-            # Update password via Supabase Auth API
-            import httpx
-            
-            async with httpx.AsyncClient() as client:
-                response = await client.put(
-                    f"{supabase_client.auth_url}/user",
-                    headers={
-                        "apikey": supabase_client.supabase_key,
-                        "Authorization": f"Bearer {current_user.id}"  # This would need the actual JWT token
-                    },
-                    json={
-                        "password": new_password
-                    }
-                )
-                
-                if response.status_code != 200:
-                    logger.error(f"Supabase password update error: {response.status_code} - {response.text}")
-                    raise HTTPException(status_code=500, detail="Failed to update password")
-                
-                return {"message": "Password updated successfully"}
-                
-        except Exception as e:
-            logger.error(f"Error updating password: {e}")
-            raise HTTPException(status_code=500, detail="Failed to update password")
-        
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            signin = await client.post(
+                f"{supabase_client.auth_url}/token",
+                params={"grant_type": "password"},
+                headers=headers,
+                json={"email": current_user.email, "password": current_password},
+            )
+            if signin.status_code != 200:
+                raise HTTPException(status_code=400, detail="Your current password is incorrect.")
+            access_token = signin.json().get("access_token")
+            if not access_token:
+                raise HTTPException(status_code=500, detail="Failed to update password")
+
+            update = await client.put(
+                f"{supabase_client.auth_url}/user",
+                headers={**headers, "Authorization": f"Bearer {access_token}"},
+                json={"password": new_password},
+            )
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error changing password: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to change password: {str(e)}")
+        logger.error(f"Password change failed for user {current_user.id}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to update password")
+
+    if update.status_code == 200:
+        return {"message": "Password updated successfully"}
+
+    # Supabase answers 422 for a password it refuses (too weak, or found in a
+    # breach once leaked-password protection is on). Its `msg` is written for
+    # end users, so pass it through; anything else stays a generic 500.
+    try:
+        body = update.json()
+    except ValueError:
+        body = {}
+    msg = body.get("msg") or body.get("message") or body.get("error_description")
+    if update.status_code == 422 and msg:
+        raise HTTPException(status_code=400, detail=msg)
+    logger.error(f"Supabase password update returned {update.status_code} for user {current_user.id}")
+    raise HTTPException(status_code=500, detail="Failed to update password")
+
 
 @router.get("/", response_model=List[UserResponse])
 async def list_users(
@@ -150,6 +174,33 @@ async def list_users(
     except Exception as e:
         logger.error(f"Error listing users: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to list users: {str(e)}")
+
+# Declared before /{user_id}: routes match in order, and until 2026-12-03
+# GET /users/audit-logs was swallowed by /{user_id} (422, UUID parse).
+@router.get("/audit-logs", response_model=List[Dict[str, Any]])
+async def list_all_audit_logs(
+    skip: int = 0,
+    limit: int = 100,
+    current_user: User = Depends(get_admin_user)  # Only admins can view audit logs
+):
+    """
+    List all audit logs across all users (admin only).
+    Returns most recent entries first.
+    """
+    try:
+        response = supabase_client.table("audit_log").select("*").range(skip, skip + limit - 1).order("created_at", desc=True).execute()
+
+        if hasattr(response, "error") and response.error is not None:
+            logger.error(f"Error listing audit logs: {response.error}")
+            raise HTTPException(status_code=500, detail="Failed to list audit logs")
+
+        return response.data
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error listing audit logs: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to list audit logs: {str(e)}")
 
 @router.get("/{user_id}", response_model=UserResponse)
 async def get_user(
@@ -285,31 +336,6 @@ async def delete_user(
     except Exception as e:
         logger.error(f"Error deleting user: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to delete user: {str(e)}")
-
-@router.get("/audit-logs", response_model=List[Dict[str, Any]])
-async def list_all_audit_logs(
-    skip: int = 0,
-    limit: int = 100,
-    current_user: User = Depends(get_admin_user)  # Only admins can view audit logs
-):
-    """
-    List all audit logs across all users (admin only).
-    Returns most recent entries first.
-    """
-    try:
-        response = supabase_client.table("audit_log").select("*").range(skip, skip + limit - 1).order("created_at", desc=True).execute()
-
-        if hasattr(response, "error") and response.error is not None:
-            logger.error(f"Error listing audit logs: {response.error}")
-            raise HTTPException(status_code=500, detail="Failed to list audit logs")
-
-        return response.data
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error listing audit logs: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list audit logs: {str(e)}")
 
 @router.get("/{user_id}/audit-logs", response_model=List[Dict[str, Any]])
 async def get_user_audit_logs(

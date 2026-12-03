@@ -14,10 +14,15 @@ from app.core.config import settings
 from app.core.sentry_filtering import before_send, is_transient_network_error
 from app.core.errors import register_exception_handlers, server_error_response
 
+_ENVIRONMENT = os.environ.get("ENVIRONMENT", "development")
 sentry_sdk.init(
-    dsn=os.environ.get("SENTRY_DSN"),
+    # Production only. All 8 events of Sentry BACKEND-CUSHLABS-AI-WEBSCRAPER-D
+    # came from a developer machine (environment=development) and made the
+    # production picture look worse than it was. The frontend already gates on
+    # import.meta.env.PROD.
+    dsn=os.environ.get("SENTRY_DSN") if _ENVIRONMENT == "production" else None,
     send_default_pii=True,
-    environment=os.environ.get("ENVIRONMENT", "development"),
+    environment=_ENVIRONMENT,
     traces_sample_rate=0.2,
     # Drop transient network/DNS blips so the error stream stays actionable.
     before_send=before_send,
@@ -142,7 +147,8 @@ async def lifespan(app: FastAPI):
 # Create FastAPI app with lifespan
 app = FastAPI(
     title=settings.PROJECT_NAME,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
+    # Hidden in production: it advertised every endpoint, admin ones included.
+    openapi_url=None if settings.ENVIRONMENT == "production" else f"{settings.API_V1_STR}/openapi.json",
     lifespan=lifespan
 )
 

@@ -24,7 +24,7 @@ upstash-redis>=1.2.0,<2
 
 # File handling and utilities
 aiofiles==23.2.1
-Pillow>=12.3.0,<13  # security: 12 advisories fixed in 12.3.0; transitive via reportlab, no direct use
+Pillow>=13.0.0,<14  # security: ~25 advisories (3 critical) fixed in 13.0.0; transitive via reportlab (needs pillow>=9), no direct use
 reportlab>=4.0.0
 
 # JWT and authentication (Supabase JWKS validation — see core/auth.py)

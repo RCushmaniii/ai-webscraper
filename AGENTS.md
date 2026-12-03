@@ -235,6 +235,13 @@ One IP sent ~1,000 POSTs to analysis endpoints that had **no login check**: ~850
 - **Any fetch of a caller-supplied URL goes through `app/core/url_safety`**: one-off fetches use `safe_get` (public addresses only, every redirect hop re-checked, 5 MB cap); a long-lived client carries `event_hooks={"request": [make_request_guard()]}`, as the crawler's does, which vets page fetches, every redirect hop and broken-link probes. Sign-up is open, so before this a user could crawl a page redirecting to `169.254.169.254` and read the stored snapshot. Never a bare `httpx.get(url, follow_redirects=True)`.
 - **The limiter never fails open.** Upstash error or >1 s → the in-process limiter for 60 s (exact in prod: one uvicorn process). A per-IP bucket is always enforced alongside the unverified-`sub` user bucket, so rotating fake tokens does not mint fresh buckets.
 
+### 1e. Capacity and database hardening (2026-12-03)
+
+- **At most `MAX_CONCURRENT_CRAWLS = 3` crawls run at once** (`worker.crawl_site` semaphore); extra crawls stay `queued` and start as slots free. A crawl stopped or failed while queued is skipped when its slot arrives. Sign-up is open and the 4 GB VPS also runs the paying client portal; do not raise this without measuring memory.
+- **SECURITY DEFINER functions are not callable by anon/authenticated** (migration `20261203030000`, rollback in `supabase/rollbacks/`). Trigger functions still fire (EXECUTE is only checked at CREATE TRIGGER; verified with a real sign-up). New users get `role = 'user'`; admin rights come only from `is_admin`, guarded by `prevent_is_admin_escalation`.
+- **Password change re-checks the current password** (Supabase password grant, then update with that session). It never worked before 2026-12-03.
+- **Sentry receives backend events only when `ENVIRONMENT=production`.** Supabase gateway blips ("upstream connect error", "JSON could not be generated") are classified transient.
+
 ### 2. User Tier System
 
 **Users have tier-based access**:
